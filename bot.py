@@ -27,6 +27,7 @@ Python standard library only.
 """
 
 import argparse
+import decimal
 import json
 import os
 import re
@@ -53,6 +54,14 @@ SYMBOLS = {
     "BTC": "BTC-PERP.HYPERLIQUID",
     "ETH": "ETH-PERP.HYPERLIQUID",
     "SOL": "SOL-PERP.HYPERLIQUID",
+}
+# Venue qty steps (GET /v1/instruments, 2026-12-27): an order whose
+# qty is not an exact multiple is refused HTTP 422 qty_increment,
+# so quantities are floored to the step before sending.
+QTY_INCREMENT = {
+    "BTC-PERP.HYPERLIQUID": decimal.Decimal("0.00001"),
+    "ETH-PERP.HYPERLIQUID": decimal.Decimal("0.0001"),
+    "SOL-PERP.HYPERLIQUID": decimal.Decimal("0.01"),
 }
 SIZE_PCT = 0.03          # equity fraction per symbol
 FLOOR_SIZE_PCT = 0.02    # smaller size for fills-floor trades
@@ -90,8 +99,13 @@ def http_json(method, url, body=None, headers=None, timeout=25, tries=3):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode())
-        except urllib.error.HTTPError:
-            raise  # a real answer from the venue; do not retry blindly
+        except urllib.error.HTTPError as exc:
+            # A real answer from the venue; do not retry blindly.
+            # Keep the response body: it names the refusal reason
+            # (e.g. 422 qty_increment), which the status line hides.
+            detail = exc.read().decode(errors="replace")[:500]
+            raise RuntimeError(
+                "HTTP %d %s: %s" % (exc.code, url, detail)) from None
         except Exception as exc:
             last = exc
             if attempt + 1 < tries:
@@ -191,6 +205,14 @@ class Desk:
         if not self.dry_run and not re.fullmatch(r"[0-9a-f]{8}", tag):
             log("WAIT commit8 not set yet (%s); no live order sent" % tag)
             return None
+        step = QTY_INCREMENT.get(symbol)
+        qty_dec = decimal.Decimal(str(qty))
+        if step is not None:
+            qty_dec = (qty_dec // step) * step
+        if qty_dec <= 0:
+            log("SKIP %s %s qty=%s below venue step %s" % (
+                side, symbol, qty, step))
+            return None
         self.state["order_n"] += 1
         n = self.state["order_n"]
         body = {
@@ -200,12 +222,13 @@ class Desk:
             "side": side,
             "type": "market",
             "time_in_force": "gtc",
-            "qty": ("%.6f" % qty).rstrip("0").rstrip("."),
+            "qty": format(qty_dec.normalize(), "f"),
             "position_effect": effect,
         }
         if self.dry_run:
             log("DRY-RUN order %s" % json.dumps(body))
             return {"order": body}
+        save_state(self.state)  # burn the tag even if the venue refuses
         resp = http_json("POST", PREDICTED_API + "/v1/orders", body,
                          headers={"authorization": "Bearer " + self.api_key})
         order = resp.get("order", {})
